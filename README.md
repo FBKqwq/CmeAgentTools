@@ -1,6 +1,6 @@
 # agent_Toools
 
-Python Agent 工具后端，仿照 `agent-java-master` 中的 Agent API，供平台工具注册与本地联调。
+Python Agent 工具后端，供平台工具注册与本地联调。
 
 ## 环境
 
