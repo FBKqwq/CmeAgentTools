@@ -1,0 +1,448 @@
+# Agent Tools 内网注册说明
+
+## 通用配置
+
+- 类型：`HTTP`
+- 方法：`POST`
+- Content-Type：`application/json`
+- 超时：`10000` 毫秒
+- Base URL：`http://<工具服务内网IP>:19386`
+- 工具启用后刷新缓存，并在对应 LLM 节点显式绑定。
+- 工具结果是知识证据，不是最终诊断；不得根据单条 `evidence_strength >= 4` 直接宣布方向已明确。
+
+## 1. etiology_classification
+
+- 显示名：病因分类证据检索
+- URL：`/agent/service/api/knowledge/etiology/classification`
+- 描述：根据已经标准化并去重的患者症状检索候选病因、教材证据强度、舌脉和诱因线索；用于病因快速筛查，不直接输出最终病因结论。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项",
+    "required": true
+  }
+]
+```
+
+## 2. etiology_theory
+
+- 显示名：病因基本理论检索
+- URL：`/agent/service/api/knowledge/etiology/theory`
+- 描述：按病因名称查询定义、完整症状、舌脉、病机、治则和变证，用于验证候选病因是否符合完整理论标准；无候选病因时不要调用。
+- 默认参数 JSON：`{"etiology_name":"${etiology_name}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "etiology_name",
+    "type": "string",
+    "description": "待验证的标准病因名称，例如寒邪",
+    "required": true
+  }
+]
+```
+
+## 3. etiology_differentiation
+
+- 显示名：病因鉴别规则检索
+- URL：`/agent/service/api/knowledge/etiology/differentiation`
+- 描述：查询两个相似病因之间的鉴别要点、双方证据和关键追问；仅在候选病因难以区分时调用，不用于单一病因理论查询。
+- 默认参数 JSON：`{"etiology_a":"${etiology_a}","etiology_b":"${etiology_b}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "etiology_a",
+    "type": "string",
+    "description": "第一个标准病因名称",
+    "required": true
+  },
+  {
+    "name": "etiology_b",
+    "type": "string",
+    "description": "第二个且与第一个不同的标准病因名称",
+    "required": true
+  }
+]
+```
+
+## 4. qixue_classification
+
+- 显示名：气血津液分类证据检索
+- URL：`/agent/service/api/knowledge/qixue/classification`
+- 描述：根据标准化症状检索气、血、津液相关候选病理因素、教材证据强度和舌脉特征；数据来自 qixue_symptom_mapping，不直接形成证型结论。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项",
+    "required": true
+  }
+]
+```
+
+## 5. qixue_theory
+
+- 显示名：气血津液基本理论检索
+- URL：`/agent/service/api/knowledge/qixue/theory`
+- 描述：按病理因素名称查询定义、完整症状、舌脉、病机和常见证型，用于验证分类工具召回的气血津液候选因素。
+- 默认参数 JSON：`{"factor_name":"${factor_name}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "factor_name",
+    "type": "string",
+    "description": "待验证的标准病理因素名称，例如气虚或血瘀",
+    "required": true
+  }
+]
+```
+
+## 6. qixue_differentiation
+
+- 显示名：气血津液鉴别规则检索
+- URL：`/agent/service/api/knowledge/qixue/differentiation`
+- 描述：查询两个相似气血津液病理因素的鉴别要点、双方证据与关键追问；仅在候选因素难以区分时调用。
+- 默认参数 JSON：`{"factor_a":"${factor_a}","factor_b":"${factor_b}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "factor_a",
+    "type": "string",
+    "description": "第一个标准病理因素名称",
+    "required": true
+  },
+  {
+    "name": "factor_b",
+    "type": "string",
+    "description": "第二个且与第一个不同的标准病理因素名称",
+    "required": true
+  }
+]
+```
+
+## AgentDesign Step 2：三个专家工具
+
+脏腑、经络和六经工具均读取只读数据库。经络映射表采用“一条症状证据一行”的结构，工具会按经络分组并在 `evidence_records` 中保留每条原始记录、评分与来源。经络理论表和鉴别表没有数值评分或独立来源字段，因此对应结果保持 `evidence_strength=null`、`source=null`，不得补造评分或来源。
+
+## 7. zangfu_symptom_mapping
+
+- 显示名：脏腑症状映射证据检索
+- URL：`/agent/service/api/knowledge/zangfu/symptom-mapping`
+- 描述：根据标准化症状检索脏腑证候候选、舌脉与数据库证据强度；只提供辨证证据，不直接确定病位或证型。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项",
+    "required": true
+  }
+]
+```
+
+## 8. zangfu_theory
+
+- 显示名：脏腑基本理论检索
+- URL：`/agent/service/api/knowledge/zangfu/theory`
+- 描述：按标准脏腑证候名称精确查询定义、完整症状、舌脉、病机与常见证候；输入心、肝、脾、肺、肾等标准脏腑名时返回该脏腑下的细分证候，用于验证症状映射召回的候选。
+- 默认参数 JSON：`{"zangfu_name":"${zangfu_name}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "zangfu_name",
+    "type": "string",
+    "description": "待验证的标准脏腑证候名称，例如心气虚",
+    "required": true
+  }
+]
+```
+
+## 9. zangfu_differentiation
+
+- 显示名：脏腑证候鉴别规则检索
+- URL：`/agent/service/api/knowledge/zangfu/differentiation`
+- 描述：查询两个相似脏腑证候之间的鉴别要点、双方证据和关键追问；支持正向或反向输入。
+- 默认参数 JSON：`{"zangfu_a":"${zangfu_a}","zangfu_b":"${zangfu_b}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "zangfu_a",
+    "type": "string",
+    "description": "第一个标准脏腑证候名称",
+    "required": true
+  },
+  {
+    "name": "zangfu_b",
+    "type": "string",
+    "description": "第二个且与第一个不同的标准脏腑证候名称",
+    "required": true
+  }
+]
+```
+
+## 10. jingluo_symptom_mapping
+
+- 显示名：经络症状映射证据检索
+- URL：`/agent/service/api/knowledge/jingluo/symptom-mapping`
+- 描述：根据标准化症状检索经络候选；按经络聚合命中的数据库记录，返回匹配方式、原始证据评分、来源文本和记录 ID，用于循经定位初筛，不直接确定经络病位。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项",
+    "required": true
+  }
+]
+```
+
+## 11. jingluo_theory
+
+- 显示名：经络基本理论检索
+- URL：`/agent/service/api/knowledge/jingluo/theory`
+- 描述：按经络名称查询数据库中的循行、所属脏腑、核心特征、是动病、所生病及心血管联系；支持十二正经的常用简称。理论表没有数值证据评分。
+- 默认参数 JSON：`{"jingluo_name":"${jingluo_name}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "jingluo_name",
+    "type": "string",
+    "description": "经络全称或受支持的简称，例如手少阴心经或心经",
+    "required": true
+  }
+]
+```
+
+## 12. jingluo_differentiation
+
+- 显示名：经络鉴别证据检索
+- URL：`/agent/service/api/knowledge/jingluo/differentiation`
+- 描述：查询数据库中两个经络的鉴别要点、适用场景和关键追问；支持正向、反向及十二正经常用简称。仅返回已有规则，不派生双方证据或数值评分。
+- 默认参数 JSON：`{"jingluo_a":"${jingluo_a}","jingluo_b":"${jingluo_b}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "jingluo_a",
+    "type": "string",
+    "description": "第一个经络全称或受支持的简称",
+    "required": true
+  },
+  {
+    "name": "jingluo_b",
+    "type": "string",
+    "description": "第二个且与第一个不同的经络名称",
+    "required": true
+  }
+]
+```
+
+## 13. liujing_symptom_mapping
+
+- 显示名：六经症状映射证据检索
+- URL：`/agent/service/api/knowledge/liujing/symptom-mapping`
+- 描述：根据标准化症状检索六经证候候选、舌脉和数据库证据强度；用于六经辨证初筛，不直接确定六经病证。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项",
+    "required": true
+  }
+]
+```
+
+## 14. liujing_theory
+
+- 显示名：六经基本理论检索
+- URL：`/agent/service/api/knowledge/liujing/theory`
+- 描述：按标准六经证候名称精确查询定义、核心症状、舌脉、提纲证和传变路径；输入太阳、阳明、少阳、太阴、少阴、厥阴或相应“病”名时返回该纲下的细分证候。
+- 默认参数 JSON：`{"liujing_name":"${liujing_name}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "liujing_name",
+    "type": "string",
+    "description": "待验证的标准六经证候名称，例如太阳伤寒或少阴寒化",
+    "required": true
+  }
+]
+```
+
+## 15. liujing_differentiation
+
+- 显示名：六经证候鉴别规则检索
+- URL：`/agent/service/api/knowledge/liujing/differentiation`
+- 描述：查询两个相似六经证候的鉴别要点、双方证据和关键追问；支持正向或反向输入。
+- 默认参数 JSON：`{"liujing_a":"${liujing_a}","liujing_b":"${liujing_b}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "liujing_a",
+    "type": "string",
+    "description": "第一个标准六经证候名称",
+    "required": true
+  },
+  {
+    "name": "liujing_b",
+    "type": "string",
+    "description": "第二个且与第一个不同的标准六经证候名称",
+    "required": true
+  }
+]
+```
+
+## AgentDesign Step 3：卫气营血与三焦症状映射工具
+
+卫气营血与三焦映射表均采用“一条症状证据一行”的结构。接口按领域阶段和 `subtype` 分组，返回匹配方式、命中数量、数据库原始评分、来源文本和记录 ID。聚合后的 `evidence_strength` 取已命中数据库记录的最高分，仅表示知识证据权重，不是诊断概率。
+
+## 16. wqyx_symptom_mapping
+
+- 显示名：卫气营血症状映射证据检索
+- URL：`/agent/service/api/knowledge/weiqiyingxue/symptom-mapping`
+- 描述：根据标准化症状检索卫分、气分、营分、血分及其细分候选，返回命中症状、匹配方式、数据库证据强度、原始记录与来源；用于阶段初筛和匹配度计算，不直接确定卫气营血阶段。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项，可包含舌象和脉象描述",
+    "required": true
+  }
+]
+```
+
+## 17. sj_symptom_mapping
+
+- 显示名：三焦症状映射证据检索
+- URL：`/agent/service/api/knowledge/sanjiao/symptom-mapping`
+- 描述：根据标准化症状检索上焦、中焦、下焦及其细分候选，返回命中症状、匹配方式、数据库证据强度、原始记录与来源；用于三焦病位初筛和匹配度计算，不直接确定三焦证候。
+- 默认参数 JSON：`{"symptom_list":"${symptom_list}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "symptom_list",
+    "type": "array",
+    "description": "已经标准化、去重的患者症状列表，1至50项，可包含舌象和脉象描述",
+    "required": true
+  }
+]
+```
+
+## 18. session_state_manager
+
+- 显示名：会话状态维护
+- URL：`/agent/service/api/session/state`
+- 额外 Header：`X-CmeAgent-Tool-Token: <与服务端 CMEAGENT_STATE_TOOL_TOKEN 相同的令牌>`
+- 描述：按平台会话实例维护患者快照、八类辨证阶段、两阶段问答、提问上限、明确结论和版本号；进入阶段前读取，提问、回答或阶段状态变化后立即写入，不负责生成诊断或决定路由。
+- 默认参数 JSON：`{"operation":"${operation}","session_id":"${session_id}","request_id":"${request_id}","expected_version":"${expected_version}","payload":"${payload}"}`
+- `session_id` 必须传当前流程的 `PM_INSTANCE_ID`。建议在 LLM 节点输入变量中把 `PM_INSTANCE_ID` 映射为 `session_id`，并在系统提示词中明确禁止自行编造。
+- Property Schema：
+
+```json
+[
+  {
+    "name": "operation",
+    "type": "string",
+    "enum": [
+      "initialize",
+      "get",
+      "update_patient",
+      "update_stage",
+      "record_question",
+      "record_answer",
+      "close_session"
+    ],
+    "description": "状态操作类型；进入阶段先 get，再基于返回 version 执行变更",
+    "required": true
+  },
+  {
+    "name": "session_id",
+    "type": "string",
+    "description": "当前平台多轮会话的 PM_INSTANCE_ID",
+    "required": true
+  },
+  {
+    "name": "request_id",
+    "type": "string",
+    "description": "变更操作的唯一幂等 ID；get 可不传",
+    "required": false
+  },
+  {
+    "name": "expected_version",
+    "type": "integer",
+    "description": "最近一次 get 或变更结果中的 version；get 和首次 initialize 可不传",
+    "required": false
+  },
+  {
+    "name": "payload",
+    "type": "object",
+    "description": "操作参数对象；get 不传，其他操作按下方合同传入",
+    "required": false
+  }
+]
+```
+
+操作顺序与关键 payload：
+
+1. `initialize`：`{"patient":{...},"stages":[{"stage_key":"bagang","question_limit":4},...]}`，必须完整配置八个阶段。
+2. `get`：不传 `payload`，读取最新状态和 `version`。
+3. `update_patient`：`{"patient_patch":{"chief_complaint":"...","age":30,"gender":"女"}}`。
+4. `record_question`：`{"stage_key":"bagang","question":"是否恶寒？"}`；保存返回的 `question_no`。
+5. `record_answer`：`{"stage_key":"bagang","question_no":1,"answer":"...","result":{...}}`。
+6. `update_stage`：`{"stage_key":"bagang","status":"completed","is_clear":true,"conclusion":{...}}`；八纲明确结论必须包含 `surface_interior`、`cold_heat`、`deficiency_excess`、`yin_yang`。
+7. `close_session`：`{"status":"completed"}` 或 `{"status":"cancelled","reason":"..."}`。
+
+出现 HTTP 409 时不得盲目重试写入；先执行 `get` 取得最新 `version`，合并上下文后使用新的 `request_id` 再提交。相同 `request_id` 的自动重试不会重复增加提问次数。
+
+## 注册后核验
+
+1. 对十八个 URL 分别执行正常、无命中、参数错误和超时测试。
+2. 启用工具并刷新平台工具缓存。
+3. 病因子 Agent 绑定三个 `etiology_*` 工具，气血津液子 Agent 绑定三个 `qixue_*` 工具。
+4. 脏腑专家绑定三个 `zangfu_*` 工具，经络专家绑定三个 `jingluo_*` 工具，六经专家绑定三个 `liujing_*` 工具。
+5. 卫气营血专家只绑定 `wqyx_symptom_mapping`，三焦专家只绑定 `sj_symptom_mapping`。
+6. 需要维护共享状态的主协调节点和专家节点绑定 `session_state_manager`；每轮开始先读取，提问前后分别记录问题与回答，阶段结束后更新状态。
+7. 从 Agent 事件流确认出现真实的 `tool_call` 和 `tool_result`，并确认同一 `PM_INSTANCE_ID` 在多轮对话中读取到相同状态。
