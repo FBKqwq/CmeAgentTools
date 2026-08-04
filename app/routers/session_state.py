@@ -18,11 +18,7 @@ logger = logging.getLogger(__name__)
 def _authenticate(provided_token: str | None):
     configured_token = get_settings().cmeagent_state_tool_token
     if not configured_token:
-        return fail(
-            "会话状态工具尚未配置鉴权令牌",
-            status_code=503,
-            error_type="state_tool_not_configured",
-        )
+        return None
     if not provided_token or not hmac.compare_digest(provided_token, configured_token):
         return fail(
             "会话状态工具鉴权失败",

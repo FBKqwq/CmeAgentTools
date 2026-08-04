@@ -375,8 +375,8 @@
 
 - 显示名：会话状态维护
 - URL：`/agent/service/api/session/state`
-- 额外 Header：`X-CmeAgent-Tool-Token: <与服务端 CMEAGENT_STATE_TOOL_TOKEN 相同的令牌>`
-- 描述：按平台会话实例维护患者快照、八类辨证阶段、两阶段问答、提问上限、明确结论和版本号；进入阶段前读取，提问、回答或阶段状态变化后立即写入，不负责生成诊断或决定路由。
+- 额外 Header：当前部署不配置；仅当服务端显式设置 `CMEAGENT_STATE_TOOL_TOKEN` 时，才发送 `X-CmeAgent-Tool-Token: <相同令牌>`。
+- 描述：按平台会话实例维护患者快照、八类辨证阶段、两阶段问答、阶段提交检查点、主治路由/准入历史、专家原始结果引用和版本号；进入阶段前读取，提问、回答、路由、准入或阶段状态变化后立即写入，不负责生成诊断。
 - 默认参数 JSON：`{"operation":"${operation}","session_id":"${session_id}","request_id":"${request_id}","expected_version":"${expected_version}","payload":"${payload}"}`
 - `session_id` 必须传当前流程的 `PM_INSTANCE_ID`。建议在 LLM 节点输入变量中把 `PM_INSTANCE_ID` 映射为 `session_id`，并在系统提示词中明确禁止自行编造。
 - Property Schema：
@@ -391,6 +391,8 @@
       "get",
       "update_patient",
       "update_stage",
+      "rollback_stage",
+      "update_orchestration",
       "record_question",
       "record_answer",
       "close_session"
@@ -432,17 +434,188 @@
 3. `update_patient`：`{"patient_patch":{"chief_complaint":"...","age":30,"gender":"女"}}`。
 4. `record_question`：`{"stage_key":"bagang","question":"是否恶寒？"}`；保存返回的 `question_no`。
 5. `record_answer`：`{"stage_key":"bagang","question_no":1,"answer":"...","result":{...}}`。
-6. `update_stage`：`{"stage_key":"bagang","status":"completed","is_clear":true,"conclusion":{...}}`；八纲明确结论必须包含 `surface_interior`、`cold_heat`、`deficiency_excess`、`yin_yang`。
-7. `close_session`：`{"status":"completed"}` 或 `{"status":"cancelled","reason":"..."}`。
+6. `update_orchestration`：保存主治编排运行态。示例：
 
-出现 HTTP 409 时不得盲目重试写入；先执行 `get` 取得最新 `version`，合并上下文后使用新的 `request_id` 再提交。相同 `request_id` 的自动重试不会重复增加提问次数。
+   ```json
+   {
+     "round": 2,
+     "no_progress_count": 0,
+     "candidate_experts": ["zangfu", "jingluo"],
+     "review_request": {
+       "type": "cross_expert_conflict",
+       "experts": ["zangfu", "jingluo"]
+     },
+     "expert_result_ref": {
+       "result_id": "expert-result-002",
+       "agent": "zangfu",
+       "process_instance_id": "sub-process-002",
+       "storage_uri": "mysql://expert_result/expert-result-002"
+     },
+     "route_decision": {
+       "decision_id": "route-002",
+       "round": 2,
+       "route_code": "CALL_EXPERT",
+       "target_experts": ["zangfu"],
+       "candidate_experts": ["zangfu", "jingluo"],
+       "reason": "病位未明，脏腑证据价值最高",
+       "evidence_refs": ["patient.standardized_symptoms"]
+     },
+     "admission_decision": {
+       "decision_id": "admission-002",
+       "action": "COMMIT",
+       "stage_key": "zangfu",
+       "expert_result_id": "expert-result-002",
+       "reason": "结构、证据与共享快照一致",
+       "conflicts": [],
+       "uncertainty": []
+     }
+   }
+   ```
+
+   `route_history`、`admission_history` 和 `review_history` 由服务端追加；专家正文应保存在外部持久化位置，快照只保存 `expert_result_refs`。
+7. `update_stage`：`{"stage_key":"bagang","status":"completed","is_clear":true,"conclusion":{...},"expert_result_id":"expert-result-001"}`。每次 `completed` 前，服务端自动保存阶段检查点；若提供 `expert_result_id`，该引用必须已通过 `update_orchestration` 登记。八纲明确结论必须包含 `surface_interior`、`cold_heat`、`deficiency_excess`、`yin_yang`。
+8. `rollback_stage`：`{"stage_key":"bagang","reason":"跨专家冲突复核不通过","expected_commit_no":1}`；仅撤销最近一次尚未撤销的提交，恢复提交前的真实阶段状态并保留回滚审计，不会用 `blocked` 代替回滚。
+9. `close_session`：终态可取 `completed`、`partial`、`insufficient`、`safety_stopped`、`failed`、`cancelled`。除 `completed` 外必须提供 `reason`，例如 `{"status":"safety_stopped","reason":"发现明确高风险征象"}`。
+
+除 `get` 和首次 `initialize` 外，所有写操作（包括 `rollback_stage`、`update_orchestration`）都必须携带唯一 `request_id` 和最近一次读取到的 `expected_version`。出现 HTTP 409 时不得盲目重试写入；先执行 `get` 取得最新 `version`，合并上下文后使用新的 `request_id` 再提交。相同 `request_id` 的自动重试不会重复增加提问、路由历史或回滚次数。
 
 ## 注册后核验
 
-1. 对十八个 URL 分别执行正常、无命中、参数错误和超时测试。
+1. 对二十二个 POST URL 分别执行正常、无命中、参数错误和超时测试。
 2. 启用工具并刷新平台工具缓存。
 3. 病因子 Agent 绑定三个 `etiology_*` 工具，气血津液子 Agent 绑定三个 `qixue_*` 工具。
 4. 脏腑专家绑定三个 `zangfu_*` 工具，经络专家绑定三个 `jingluo_*` 工具，六经专家绑定三个 `liujing_*` 工具。
 5. 卫气营血专家只绑定 `wqyx_symptom_mapping`，三焦专家只绑定 `sj_symptom_mapping`。
-6. 需要维护共享状态的主协调节点和专家节点绑定 `session_state_manager`；每轮开始先读取，提问前后分别记录问题与回答，阶段结束后更新状态。
+6. 需要维护共享状态的主协调节点和专家节点绑定 `session_state_manager`；每轮开始先读取，路由/准入后更新编排状态，提问前后分别记录问题与回答，阶段结束后更新状态。
 7. 从 Agent 事件流确认出现真实的 `tool_call` 和 `tool_result`，并确认同一 `PM_INSTANCE_ID` 在多轮对话中读取到相同状态。
+8. 独立诊断专家绑定 `diagnosis_evidence_search` 和 `diagnosis_finalize`；八类辨证专家不得绑定终审工具，诊断子专家复核不得调用任何会写患者状态的操作。
+
+## 19. prescription_candidate_search
+
+- 显示名：个性化开方候选检索
+- URL：`/agent/service/api/knowledge/prescription/candidates`
+- 超时：`10000` 毫秒
+- 绑定范围：仅绑定独立的 `prescription_agent_v1`，不得绑定八类辨证专家或现有主治诊断节点。
+- 描述：在主治诊断完成后，根据完整患者状态与主治诊断，从 Neo4j 固定的“证候→病机→治法→方剂”路径检索、去重并评分。返回受限证候、方剂编号、路径 ID 和证据引用，不返回药味或剂量。证据不足、专家冲突、候选并列时直接返回 `no_prescription`。
+- 默认参数 JSON：`{"case_state":"${case_state}","diagnosis":"${diagnosis}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "case_state",
+    "type": "object",
+    "description": "患者完整状态快照，包含标准症状、舌脉、八类专家阶段结论、风险和冲突状态",
+    "required": true
+  },
+  {
+    "name": "diagnosis",
+    "type": "object",
+    "description": "主治专家 FINAL_ASSESSMENT；应包含 conclusion_status 和首选证候",
+    "required": true
+  }
+]
+```
+
+## 20. prescription_finalize
+
+- 显示名：个性化开方终审
+- URL：`/agent/service/api/knowledge/prescription/finalize`
+- 超时：`10000` 毫秒
+- 绑定范围：仅绑定独立的 `prescription_agent_v1`。
+- 描述：接收受限 LLM 从本次候选中选择的证候、方剂编号、路径 ID 和证据引用，重新执行候选检索并再次查询 Neo4j 方剂详情。选择越界、证据无效、分数不足、药味剂量不完整或候选不可区分时返回 `no_prescription`。最终药味、剂量和君臣佐使只能来自该接口。
+- 默认参数 JSON：`{"case_state":"${case_state}","diagnosis":"${diagnosis}","selection":"${selection}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "case_state",
+    "type": "object",
+    "description": "与候选检索完全相同的患者完整状态快照",
+    "required": true
+  },
+  {
+    "name": "diagnosis",
+    "type": "object",
+    "description": "与候选检索完全相同的主治诊断",
+    "required": true
+  },
+  {
+    "name": "selection",
+    "type": "object",
+    "description": "仅允许 graph_syndrome、formula_code、path_id、evidence_refs 四个字段；严禁传药味或剂量",
+    "required": true
+  }
+]
+```
+
+开方 Agent 的节点接线、条件表达式和验收步骤见 `docs/prescription_agent_v1_workflow.md`。平台事件流必须依次出现两个真实 HTTP 工具调用，最终展示层只读取终审响应的 `data.prescription`；不得使用 LLM 文本拼出处方。
+
+## 21. diagnosis_evidence_search
+
+- 显示名：诊断病例与图谱证据检索
+- URL：`/agent/service/api/knowledge/diagnosis/evidence`
+- 超时：`10000` 毫秒
+- 绑定范围：只绑定问诊结束后的独立诊断专家，不绑定八类辨证专家、主治问诊节点或开方专家。
+- 描述：读取不可变患者状态快照，查询脱敏相似病例，并使用患者标准症状、舌象和脉象值限制图谱症状节点；沿固定的“疾病-包含症状->症状-四诊审证->证候”两跳路径聚合诊断候选。返回真实疾病/证候节点、共享症状证据、八纲一致性、候选差异、pair_ref 和证据缺口。相似病例仅作佐证，排序分不是诊断概率；无图谱桥接命中时返回 insufficient。
+- 默认参数 JSON：`{"case_state":"${CASE_STATE}","snapshot_version":"${SNAPSHOT_VERSION}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "case_state",
+    "type": "object",
+    "description": "问诊结束时的完整患者状态快照；诊断流程只读，不得修改或合并子专家结果",
+    "required": true
+  },
+  {
+    "name": "snapshot_version",
+    "type": "string",
+    "description": "快照版本号或稳定摘要；诊断全流程必须保持一致",
+    "required": true
+  }
+]
+```
+
+## 22. diagnosis_finalize
+
+- 显示名：诊断图谱终审
+- URL：`/agent/service/api/knowledge/diagnosis/finalize`
+- 超时：`10000` 毫秒
+- 绑定范围：只绑定独立诊断专家的 `FINALIZE` 分支，不绑定子专家或开方专家。
+- 描述：接收诊断专家从本次图谱候选中逐字复制的疾病/证候 elementId 与 name、pair_ref 和证据引用，重新查询两个真实节点及当前患者共享症状桥。节点、名称、pair_ref、快照症状桥、八纲或证据引用不一致时返回 not_confirmed。该工具不会修改患者快照，也不会返回方剂信息。
+- 默认参数 JSON：`{"case_state":"${CASE_STATE}","snapshot_version":"${SNAPSHOT_VERSION}","selection":"${DIAGNOSIS_SELECTION}","review_results":"${REVIEW_RESULTS}"}`
+- Property Schema：
+
+```json
+[
+  {
+    "name": "case_state",
+    "type": "object",
+    "description": "必须与证据检索完全相同的不可变患者状态快照",
+    "required": true
+  },
+  {
+    "name": "snapshot_version",
+    "type": "string",
+    "description": "必须与证据检索完全相同的快照版本号或稳定摘要",
+    "required": true
+  },
+  {
+    "name": "selection",
+    "type": "object",
+    "description": "只允许 syndrome_element_id、syndrome_name、diagnosis_element_id、diagnosis_name、pair_ref、evidence_refs；禁止附加关系、患者事实或 state_delta",
+    "required": true
+  },
+  {
+    "name": "review_results",
+    "type": "array",
+    "description": "诊断子专家只读复核结果；无复核时为空数组。只有 mode=diagnostic_review、state_delta={}、next_question=null 且证据完整的结果可帮助区分近分候选",
+    "required": true
+  }
+]
+```
+
+诊断专家的接线、子专家只读复核合同和验收场景见 `docs/diagnosis_agent_workflow.md`，系统提示词见 `doc/诊断专家提示词.md`。只有终审响应满足 `code=0 && data.status=confirmed` 时，展示层才读取 `data.exact_syndrome` 和 `data.confirmed_diagnosis`；不得读取 LLM 自由文本作为最终诊断。

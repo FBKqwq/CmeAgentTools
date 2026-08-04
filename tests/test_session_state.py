@@ -9,12 +9,17 @@ from pydantic import ValidationError
 
 from app.main import app
 from app.schemas.session_state import (
+    AdmissionDecision,
     ALL_STAGE_KEYS,
     CloseSessionPayload,
+    ExpertResultReference,
     InitializePayload,
     RecordAnswerPayload,
     RecordQuestionPayload,
+    RollbackStagePayload,
+    RouteDecision,
     SessionStateRequest,
+    UpdateOrchestrationPayload,
     UpdateStagePayload,
 )
 from app.services import session_state
@@ -73,6 +78,52 @@ class RequestValidationTests(unittest.TestCase):
                     "payload": {"unexpected": True},
                 }
             )
+
+    def test_new_mutations_require_request_and_version(self):
+        for operation, payload in (
+            (
+                "rollback_stage",
+                {"stage_key": "bagang", "reason": "冲突复核不通过"},
+            ),
+            (
+                "update_orchestration",
+                {"round": 1, "candidate_experts": ["bagang"]},
+            ),
+        ):
+            with self.subTest(operation=operation), self.assertRaises(ValidationError):
+                SessionStateRequest.model_validate(
+                    {
+                        "operation": operation,
+                        "session_id": "instance-1",
+                        "payload": payload,
+                    }
+                )
+
+    def test_non_completed_terminal_status_requires_reason(self):
+        for status in (
+            "partial",
+            "insufficient",
+            "safety_stopped",
+            "failed",
+            "cancelled",
+        ):
+            with self.subTest(status=status), self.assertRaises(ValidationError):
+                CloseSessionPayload(status=status)
+
+    def test_all_terminal_statuses_are_supported(self):
+        for status in (
+            "completed",
+            "partial",
+            "insufficient",
+            "safety_stopped",
+            "failed",
+            "cancelled",
+        ):
+            payload = CloseSessionPayload(
+                status=status,
+                reason=None if status == "completed" else "终止原因",
+            )
+            self.assertEqual(payload.status, status)
 
 
 class StateMachineTests(unittest.TestCase):
@@ -207,6 +258,174 @@ class StateMachineTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.error_type, "stage_in_progress")
 
+    def test_orchestration_persists_route_admission_review_and_result_ref(self):
+        state = make_state()
+        session_state.apply_mutation(
+            state,
+            "update_orchestration",
+            UpdateOrchestrationPayload(
+                round=1,
+                no_progress_count=0,
+                candidate_experts=["bagang", "zangfu"],
+                review_request={
+                    "type": "cross_expert_conflict",
+                    "experts": ["bagang", "zangfu"],
+                },
+                expert_result_ref=ExpertResultReference(
+                    result_id="result-bagang-1",
+                    agent="bagang",
+                    process_instance_id="process-1",
+                    storage_uri="mysql://expert_result/result-bagang-1",
+                ),
+                route_decision=RouteDecision(
+                    decision_id="route-1",
+                    round=1,
+                    route_code="CALL_EXPERT",
+                    target_experts=["bagang"],
+                    candidate_experts=["bagang", "zangfu"],
+                    reason="八纲尚未明确，优先调用八纲专家",
+                    evidence_refs=["patient.standardized_symptoms"],
+                ),
+                admission_decision=AdmissionDecision(
+                    decision_id="admission-1",
+                    action="COMMIT",
+                    stage_key="bagang",
+                    expert_result_id="result-bagang-1",
+                    reason="结构、证据与当前快照一致",
+                    conflicts=[],
+                ),
+            ),
+            now="2026-07-17T00:01:00+00:00",
+        )
+        orchestration = state["orchestration"]
+        self.assertEqual(orchestration["round"], 1)
+        self.assertEqual(orchestration["candidate_experts"], ["bagang", "zangfu"])
+        self.assertEqual(len(orchestration["route_history"]), 1)
+        self.assertEqual(len(orchestration["admission_history"]), 1)
+        self.assertEqual(len(orchestration["review_history"]), 1)
+        self.assertEqual(
+            orchestration["expert_result_refs"][0]["result_id"],
+            "result-bagang-1",
+        )
+        self.assertNotIn("raw_result", orchestration["expert_result_refs"][0])
+
+    def test_admission_rejects_unregistered_expert_result(self):
+        state = make_state()
+        with self.assertRaises(SessionStateError) as ctx:
+            session_state.apply_mutation(
+                state,
+                "update_orchestration",
+                UpdateOrchestrationPayload(
+                    admission_decision=AdmissionDecision(
+                        decision_id="admission-missing",
+                        action="COMMIT",
+                        stage_key="bagang",
+                        expert_result_id="missing-result",
+                        reason="尝试提交",
+                    )
+                ),
+            )
+        self.assertEqual(ctx.exception.error_type, "expert_result_not_found")
+
+    def test_completed_stage_can_restore_pre_commit_state(self):
+        state = make_state()
+        session_state.apply_mutation(
+            state,
+            "update_orchestration",
+            UpdateOrchestrationPayload(
+                expert_result_ref=ExpertResultReference(
+                    result_id="result-bagang-1",
+                    agent="bagang",
+                )
+            ),
+        )
+        completion = UpdateStagePayload(
+            stage_key="bagang",
+            status="completed",
+            is_clear=True,
+            conclusion={
+                "surface_interior": "表",
+                "cold_heat": "寒",
+                "deficiency_excess": "实",
+                "yin_yang": "阳",
+            },
+            evidence=[{"symptom": "恶寒"}],
+            expert_result_id="result-bagang-1",
+        )
+        session_state.apply_mutation(
+            state,
+            "update_stage",
+            completion,
+            now="2026-07-17T00:02:00+00:00",
+        )
+        self.assertEqual(state["stages"]["bagang"]["commit_no"], 1)
+        self.assertEqual(len(state["stages"]["bagang"]["commit_history"]), 1)
+
+        session_state.apply_mutation(
+            state,
+            "rollback_stage",
+            RollbackStagePayload(
+                stage_key="bagang",
+                reason="主治准入复核发现证据冲突",
+                expected_commit_no=1,
+            ),
+            now="2026-07-17T00:03:00+00:00",
+        )
+        stage = state["stages"]["bagang"]
+        self.assertEqual(stage["status"], "in_progress")
+        self.assertIsNone(stage["conclusion"])
+        self.assertEqual(state["current_stage"], "bagang")
+        self.assertEqual(stage["rollback_history"][0]["commit_no"], 1)
+        self.assertEqual(
+            stage["commit_history"][0]["rolled_back_at"],
+            "2026-07-17T00:03:00+00:00",
+        )
+
+    def test_rollback_rejects_missing_checkpoint(self):
+        state = make_state()
+        state["stages"]["bagang"]["status"] = "completed"
+        state["current_stage"] = None
+        with self.assertRaises(SessionStateError) as ctx:
+            session_state.apply_mutation(
+                state,
+                "rollback_stage",
+                RollbackStagePayload(stage_key="bagang", reason="测试"),
+            )
+        self.assertEqual(ctx.exception.error_type, "rollback_checkpoint_not_found")
+
+    def test_partial_close_cancels_pending_question_and_preserves_reason(self):
+        state = make_state()
+        session_state.apply_mutation(
+            state,
+            "record_question",
+            RecordQuestionPayload(stage_key="bagang", question="是否恶寒？"),
+        )
+        session_state.apply_mutation(
+            state,
+            "close_session",
+            CloseSessionPayload(status="partial", reason="达到最大编排轮次"),
+            now="2026-07-17T00:04:00+00:00",
+        )
+        self.assertEqual(state["status"], "partial")
+        self.assertEqual(state["stages"]["bagang"]["status"], "blocked")
+        self.assertEqual(
+            state["stages"]["bagang"]["questions"][0]["status"],
+            "cancelled",
+        )
+        self.assertEqual(state["close_details"]["cancelled_question_count"], 1)
+        self.assertEqual(state["close_reason"], "达到最大编排轮次")
+
+    def test_old_snapshot_is_backfilled_with_new_sections(self):
+        state = make_state()
+        del state["orchestration"]
+        for stage in state["stages"].values():
+            del stage["commit_no"]
+            del stage["commit_history"]
+            del stage["rollback_history"]
+        session_state._ensure_state_defaults(state)  # noqa: SLF001
+        self.assertEqual(state["orchestration"]["route_history"], [])
+        self.assertEqual(state["stages"]["bagang"]["commit_history"], [])
+
 
 class SessionStateApiTests(unittest.TestCase):
     @classmethod
@@ -227,16 +446,21 @@ class SessionStateApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["error_type"], "unauthorized")
 
+    @patch("app.routers.session_state.session_state_svc.manage")
     @patch("app.routers.session_state.get_settings")
-    def test_unconfigured_token_fails_closed(self, settings):
+    def test_unconfigured_token_disables_authentication(self, settings, manage):
         settings.return_value = SimpleNamespace(cmeagent_state_tool_token="")
+        manage.return_value = {
+            "state": {"session_id": "instance-1", "version": 1},
+            "meta": {},
+        }
         response = self.client.post(
             "/agent/service/api/session/state",
-            headers={"X-CmeAgent-Tool-Token": "anything"},
             json={"operation": "get", "session_id": "instance-1"},
         )
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.json()["error_type"], "state_tool_not_configured")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"]["session_id"], "instance-1")
+        manage.assert_called_once()
 
     @patch("app.routers.session_state.session_state_svc.manage")
     @patch("app.routers.session_state.get_settings")

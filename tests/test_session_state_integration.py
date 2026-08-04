@@ -21,10 +21,12 @@ class LiveSessionStateTests(unittest.TestCase):
     def setUpClass(cls):
         cls.session_id = f"state-test-{uuid.uuid4().hex}"
         cls.token = get_settings().cmeagent_state_tool_token
-        if not cls.token:
-            raise RuntimeError("CMEAGENT_STATE_TOOL_TOKEN is required for live state tests")
         cls.client = TestClient(app)
-        cls.headers = {"X-CmeAgent-Tool-Token": cls.token}
+        cls.headers = (
+            {"X-CmeAgent-Tool-Token": cls.token}
+            if cls.token
+            else {}
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -138,31 +140,108 @@ class LiveSessionStateTests(unittest.TestCase):
         self.assertEqual(patient_update["data"]["patient"]["age"], 31)
         self.assertIsNone(patient_update["data"]["patient"]["chief_complaint"])
 
+        orchestration_update = self.call(
+            {
+                "operation": "update_orchestration",
+                "session_id": self.session_id,
+                "request_id": "route-and-admit-bagang",
+                "expected_version": 4,
+                "payload": {
+                    "round": 1,
+                    "no_progress_count": 0,
+                    "candidate_experts": ["bagang"],
+                    "expert_result_ref": {
+                        "result_id": "result-bagang-1",
+                        "agent": "bagang",
+                        "process_instance_id": self.session_id,
+                        "storage_uri": "mysql://expert_result/result-bagang-1",
+                    },
+                    "route_decision": {
+                        "decision_id": "route-bagang-1",
+                        "round": 1,
+                        "route_code": "CALL_EXPERT",
+                        "target_experts": ["bagang"],
+                        "candidate_experts": ["bagang"],
+                        "reason": "八纲为全局约束，优先完成",
+                    },
+                    "admission_decision": {
+                        "decision_id": "admit-bagang-1",
+                        "action": "COMMIT",
+                        "stage_key": "bagang",
+                        "expert_result_id": "result-bagang-1",
+                        "reason": "专家结果通过结构和证据验收",
+                    },
+                },
+            }
+        )
+        self.assertEqual(orchestration_update["data"]["version"], 5)
+        self.assertEqual(
+            len(orchestration_update["data"]["orchestration"]["route_history"]),
+            1,
+        )
+
+        completion_payload = {
+            "stage_key": "bagang",
+            "status": "completed",
+            "is_clear": True,
+            "conclusion": {
+                "surface_interior": "里",
+                "cold_heat": "热",
+                "deficiency_excess": "实",
+                "yin_yang": "阳",
+            },
+            "evidence": [{"symptom": "发热"}, {"pulse": "数"}],
+            "expert_result_id": "result-bagang-1",
+        }
         completed = self.call(
             {
                 "operation": "update_stage",
                 "session_id": self.session_id,
                 "request_id": "complete-bagang",
-                "expected_version": 4,
+                "expected_version": 5,
+                "payload": completion_payload,
+            }
+        )
+        self.assertEqual(completed["data"]["version"], 6)
+        self.assertIsNone(completed["data"]["current_stage"])
+
+        rolled_back = self.call(
+            {
+                "operation": "rollback_stage",
+                "session_id": self.session_id,
+                "request_id": "rollback-bagang-1",
+                "expected_version": 6,
                 "payload": {
                     "stage_key": "bagang",
-                    "status": "completed",
-                    "is_clear": True,
-                    "conclusion": {
-                        "surface_interior": "里",
-                        "cold_heat": "热",
-                        "deficiency_excess": "实",
-                        "yin_yang": "阳",
-                    },
-                    "evidence": [{"symptom": "发热"}, {"pulse": "数"}],
+                    "reason": "集成测试验证真实状态恢复",
+                    "expected_commit_no": 1,
                 },
             }
         )
-        self.assertEqual(completed["data"]["version"], 5)
-        self.assertIsNone(completed["data"]["current_stage"])
+        self.assertEqual(rolled_back["data"]["version"], 7)
+        self.assertEqual(
+            rolled_back["data"]["stages"]["bagang"]["status"],
+            "in_progress",
+        )
+        self.assertIsNone(rolled_back["data"]["stages"]["bagang"]["conclusion"])
+
+        recommitted = self.call(
+            {
+                "operation": "update_stage",
+                "session_id": self.session_id,
+                "request_id": "complete-bagang-again",
+                "expected_version": 7,
+                "payload": completion_payload,
+            }
+        )
+        self.assertEqual(recommitted["data"]["version"], 8)
+        self.assertEqual(
+            recommitted["data"]["stages"]["bagang"]["commit_no"],
+            2,
+        )
 
         read_back = self.call({"operation": "get", "session_id": self.session_id})
-        self.assertEqual(read_back["data"]["version"], 5)
+        self.assertEqual(read_back["data"]["version"], 8)
         self.assertEqual(
             read_back["data"]["stages"]["bagang"]["conclusion"]["cold_heat"],
             "热",
@@ -171,8 +250,16 @@ class LiveSessionStateTests(unittest.TestCase):
             read_back["data"]["stages"]["bagang"]["questions"][0]["answer"],
             "恶寒不明显",
         )
+        self.assertEqual(
+            read_back["data"]["orchestration"]["expert_result_refs"][0]["result_id"],
+            "result-bagang-1",
+        )
+        self.assertEqual(
+            len(read_back["data"]["stages"]["bagang"]["rollback_history"]),
+            1,
+        )
 
-        version = 5
+        version = 8
         for stage_key in ALL_STAGE_KEYS[1:]:
             skipped = self.call(
                 {

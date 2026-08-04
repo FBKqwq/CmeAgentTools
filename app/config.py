@@ -31,6 +31,18 @@ class Settings(BaseSettings):
     cmeagent_knowledge_db_user: str = ""
     cmeagent_knowledge_db_password: str = ""
 
+    # 开方 Agent 使用独立 Neo4j 只读账号。URI、账号和密码只允许由环境变量注入。
+    cmeagent_neo4j_uri: str = ""
+    cmeagent_neo4j_user: str = ""
+    cmeagent_neo4j_password: str = ""
+    cmeagent_neo4j_database: str = "neo4j"
+    cmeagent_neo4j_connection_timeout: float = 5.0
+    cmeagent_neo4j_read_timeout: float = 8.0
+    cmeagent_neo4j_max_pool_size: int = 20
+
+    similar_case_url: str = "http://172.18.1.120:30117/api/symptom/match"
+    similar_case_timeout: float = 1.2
+
     tcm_base_url: str = "http://172.18.1.120:32406"
     tcm_rescatalog_id: str = "2069243916358475776"
     syndrome_match_url: str = "http://172.18.1.120:30117/api/query"
@@ -87,6 +99,14 @@ class Settings(BaseSettings):
             "/sunsheen_system/service/data/QueryDataByRescatalogId.json"
             f"?rescatalog_id={self.tcm_rescatalog_id}"
             "&dataId=QueryByrestId.getDataByLabel&label=症状"
+        )
+
+    @property
+    def neo4j_configured(self) -> bool:
+        return bool(
+            self.cmeagent_neo4j_uri
+            and self.cmeagent_neo4j_user
+            and self.cmeagent_neo4j_password
         )
 
 
