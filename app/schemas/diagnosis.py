@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -11,16 +12,22 @@ class DiagnosisRequestBase(BaseModel):
     case_state: dict[str, Any]
     snapshot_version: str = Field(min_length=1, max_length=128)
 
-    @field_validator("case_state")
+    @field_validator("case_state", mode="before")
     @classmethod
-    def require_case_state(cls, value: dict[str, Any]) -> dict[str, Any]:
+    def require_case_state(cls, value: Any) -> dict[str, Any]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("case_state JSON 字符串无法解析") from exc
         if not isinstance(value, dict) or not value:
             raise ValueError("case_state 必须是非空 JSON 对象")
         return value
 
-    @field_validator("snapshot_version")
+    @field_validator("snapshot_version", mode="before")
     @classmethod
-    def normalize_snapshot_version(cls, value: str) -> str:
+    def normalize_snapshot_version(cls, value: Any) -> str:
+        value = str(value)
         normalized = value.strip()
         if not normalized:
             raise ValueError("snapshot_version 不能为空")
@@ -76,11 +83,28 @@ class DiagnosisFinalizeRequest(DiagnosisRequestBase):
     selection: DiagnosisSelection
     review_results: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
 
-    @field_validator("review_results")
+    @field_validator("selection", mode="before")
+    @classmethod
+    def parse_selection(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("selection JSON 字符串无法解析") from exc
+        return value
+
+    @field_validator("review_results", mode="before")
     @classmethod
     def validate_review_results(
-        cls, values: list[dict[str, Any]]
+        cls, values: Any
     ) -> list[dict[str, Any]]:
+        if isinstance(values, str):
+            try:
+                values = json.loads(values)
+            except json.JSONDecodeError as exc:
+                raise ValueError("review_results JSON 字符串无法解析") from exc
+        if not isinstance(values, list):
+            raise ValueError("review_results 必须是对象数组")
         for value in values:
             if not isinstance(value, dict):
                 raise ValueError("review_results 必须是对象数组")

@@ -8,11 +8,19 @@ from typing import Any, Iterable
 
 from app.services import diagnosis_graph, prescription
 
-MAX_GRAPH_CANDIDATES = 20
+# 诊断主专家需要逐候选审计。过宽的症状桥接召回会同时放大噪声和模型
+# 输出规模；保留前 8 个候选，既覆盖主要鉴别项，也避免结构化裁决被截断。
+MAX_GRAPH_CANDIDATES = 8
 GRAPH_QUERY_LIMIT = 200
 MIN_NEIGHBOR_SIMILARITY = 0.45
+MAX_FALLBACK_EVIDENCE_ITEMS = 100
 
 _NORMALIZE_RE = re.compile(r"[\s，。；;、,:：/|（）()\[\]【】《》<>_-]+")
+_ASSERTION_SPLIT_RE = re.compile(r"[，,。；;！？!?\n\r]+")
+_NEGATED_ASSERTION_RE = re.compile(
+    r"^(?:我|患者|平时|目前|倒|也|并|且|就是|只是|有时|偶尔|\s)*"
+    r"(?:无|没有|没|未见|未诉|否认|不伴|并无|不怎么|不太|不觉(?:得)?|不喜欢|不想)"
+)
 _OPPOSITES = {
     "表": "里",
     "里": "表",
@@ -184,6 +192,107 @@ def _clean_matched_symptoms(value: Any) -> list[dict[str, Any]]:
     return sorted(result, key=lambda item: item["value"])
 
 
+def _split_positive_assertions(value: Any) -> list[str]:
+    """保守保留患者阳性事实片段，过滤明确否认和排除陈述。"""
+    if not isinstance(value, str):
+        return []
+    result: list[str] = []
+    for part in _ASSERTION_SPLIT_RE.split(value):
+        text = part.strip()
+        if len(text) < 2 or "排除" in text or _NEGATED_ASSERTION_RE.search(text):
+            continue
+        # 阶段证据常用“患者事实→辨证解释”；召回症状时只保留箭头前事实。
+        text = text.split("→", 1)[0].strip()
+        if len(text) >= 2:
+            result.append(text[:300])
+    return result
+
+
+def _fallback_snapshot_evidence(case_state: dict[str, Any]) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(value: Any, source_ref: str) -> None:
+        for text in _split_positive_assertions(value):
+            key = (text, source_ref)
+            if key in seen:
+                continue
+            items.append({"text": text, "source_ref": f"snapshot:{source_ref}"})
+            seen.add(key)
+
+    patient = case_state.get("patient")
+    if isinstance(patient, dict):
+        add(patient.get("chief_complaint"), "patient.chief_complaint")
+
+    stages = case_state.get("stages")
+    if isinstance(stages, dict):
+        for stage_key, stage in stages.items():
+            if not isinstance(stage, dict):
+                continue
+            questions = stage.get("questions")
+            if isinstance(questions, list):
+                for index, question in enumerate(questions):
+                    if not isinstance(question, dict) or question.get("status") != "answered":
+                        continue
+                    question_no = question.get("question_no", index + 1)
+                    add(
+                        question.get("answer"),
+                        f"stages.{stage_key}.questions.{question_no}.answer",
+                    )
+            evidence = stage.get("evidence")
+            if isinstance(evidence, list):
+                for index, record in enumerate(evidence):
+                    statement = (
+                        record.get("statement") if isinstance(record, dict) else record
+                    )
+                    add(statement, f"stages.{stage_key}.evidence.{index}.statement")
+            if len(items) >= MAX_FALLBACK_EVIDENCE_ITEMS:
+                return items[:MAX_FALLBACK_EVIDENCE_ITEMS]
+    return items[:MAX_FALLBACK_EVIDENCE_ITEMS]
+
+
+def _patient_terms_with_provenance(
+    case_state: dict[str, Any],
+) -> tuple[list[str], list[dict[str, Any]], str]:
+    explicit_terms = prescription.extract_patient_terms(case_state)
+    if explicit_terms:
+        return (
+            explicit_terms,
+            [
+                {
+                    "value": term,
+                    "source_refs": ["snapshot:patient.structured_four_diagnostics"],
+                }
+                for term in explicit_terms
+            ],
+            "structured_patient_fields",
+        )
+
+    evidence_items = _fallback_snapshot_evidence(case_state)
+    if not evidence_items:
+        return [], [], "missing"
+    try:
+        rows = diagnosis_graph.resolve_symptom_terms(
+            evidence_items,
+            limit=100,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise DiagnosisDependencyError("diagnosis symptom resolution failed") from exc
+    provenance: list[dict[str, Any]] = []
+    for row in rows:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        provenance.append(
+            {
+                "value": name,
+                "source_refs": _unique_strings(row.get("source_refs") or [], 20),
+            }
+        )
+    terms = _unique_strings((item["value"] for item in provenance), 50)
+    return terms, provenance, "snapshot_evidence_fallback"
+
+
 def _extract_bagang(case_state: dict[str, Any]) -> dict[str, str]:
     candidates: list[Any] = []
     stages = case_state.get("stages")
@@ -325,6 +434,7 @@ def _candidate_from_row(
     expert_terms: list[str],
     bagang: dict[str, str],
     similar_case: dict[str, Any] | None,
+    patient_term_provenance: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     diagnosis_name = str(row.get("diagnosis_name") or "").strip()
     syndrome_name = str(row.get("syndrome_name") or "").strip()
@@ -347,15 +457,29 @@ def _candidate_from_row(
     locations = _clean_facets(row.get("locations"))
     natures = _clean_facets(row.get("natures"))
     trends = _clean_facets(row.get("trends"))
+    etiologies = _clean_facets(row.get("etiologies"))
+    mechanisms = _clean_facets(row.get("mechanisms"))
     alignment = _bagang_alignment(bagang, locations, natures)
+
+    provenance_by_term = {
+        _normalize(item.get("value")): list(item.get("source_refs") or [])
+        for item in (patient_term_provenance or [])
+        if isinstance(item, dict) and _normalize(item.get("value"))
+    }
+    for item in matched_evidence:
+        item["snapshot_refs"] = provenance_by_term.get(_normalize(item["value"]), [])
 
     similar_terms = []
     if similar_case:
         similar_terms = _unique_strings(
             [similar_case.get("diagnosis"), similar_case.get("syndrome")]
         )
+    # 疾病名可以与患者已规范化的主症同名（如“心悸”）。该信号只用于
+    # 召回排序，不等价于确诊；最终仍须通过候选守卫与图谱终审。
     diagnosis_mode, diagnosis_match = _name_match(
-        diagnosis_name, diagnosis_aliases, [*expert_terms, *similar_terms]
+        diagnosis_name,
+        diagnosis_aliases,
+        [*patient_terms, *expert_terms, *similar_terms],
     )
     syndrome_mode, syndrome_match = _name_match(
         syndrome_name, syndrome_aliases, [*expert_terms, *similar_terms]
@@ -398,6 +522,13 @@ def _candidate_from_row(
             for item in matched_names
         ],
     ]
+    evidence_refs.extend(
+        ref
+        for item in matched_evidence
+        for ref in item.get("snapshot_refs", [])
+        if isinstance(ref, str) and ref.strip()
+    )
+    evidence_refs = _unique_strings(evidence_refs, 100)
     return {
         "pair_ref": pair_ref,
         "association_mode": "shared_patient_symptom_bridge",
@@ -422,6 +553,8 @@ def _candidate_from_row(
         "locations": locations,
         "natures": natures,
         "trends": trends,
+        "etiologies": etiologies,
+        "mechanisms": mechanisms,
         "bagang_alignment": alignment,
         "ranking_score": round(ranking_score, 4),
         "score_components": {
@@ -452,6 +585,31 @@ def _candidate_differences(candidates: list[dict[str, Any]]) -> list[dict[str, A
         other_symptoms = {
             item["value"] for item in other.get("matched_patient_evidence", [])
         }
+        first_locations = set(first.get("locations") or [])
+        other_locations = set(other.get("locations") or [])
+        first_natures = set(first.get("natures") or [])
+        other_natures = set(other.get("natures") or [])
+        first_trends = set(first.get("trends") or [])
+        other_trends = set(other.get("trends") or [])
+        first_etiologies = set(first.get("etiologies") or [])
+        other_etiologies = set(other.get("etiologies") or [])
+        first_mechanisms = set(first.get("mechanisms") or [])
+        other_mechanisms = set(other.get("mechanisms") or [])
+        discriminating_dimensions: list[str] = []
+        if first["bagang_alignment"]["status"] != other["bagang_alignment"]["status"]:
+            discriminating_dimensions.append("八纲一致性")
+        if first_locations != other_locations:
+            discriminating_dimensions.append("病位")
+        if first_natures != other_natures:
+            discriminating_dimensions.append("病性与邪正")
+        if first_etiologies != other_etiologies:
+            discriminating_dimensions.append("病因")
+        if first_mechanisms != other_mechanisms:
+            discriminating_dimensions.append("病机")
+        if first_trends != other_trends:
+            discriminating_dimensions.append("病势")
+        if first_symptoms != other_symptoms:
+            discriminating_dimensions.append("患者症状证据")
         result.append(
             {
                 "candidate_refs": [first["pair_ref"], other["pair_ref"]],
@@ -463,6 +621,17 @@ def _candidate_differences(candidates: list[dict[str, Any]]) -> list[dict[str, A
                 ),
                 "only_first_symptoms": sorted(first_symptoms - other_symptoms),
                 "only_other_symptoms": sorted(other_symptoms - first_symptoms),
+                "only_first_locations": sorted(first_locations - other_locations),
+                "only_other_locations": sorted(other_locations - first_locations),
+                "only_first_natures": sorted(first_natures - other_natures),
+                "only_other_natures": sorted(other_natures - first_natures),
+                "only_first_etiologies": sorted(first_etiologies - other_etiologies),
+                "only_other_etiologies": sorted(other_etiologies - first_etiologies),
+                "only_first_mechanisms": sorted(first_mechanisms - other_mechanisms),
+                "only_other_mechanisms": sorted(other_mechanisms - first_mechanisms),
+                "only_first_trends": sorted(first_trends - other_trends),
+                "only_other_trends": sorted(other_trends - first_trends),
+                "discriminating_dimensions": discriminating_dimensions,
                 "bagang_statuses": [
                     first["bagang_alignment"]["status"],
                     other["bagang_alignment"]["status"],
@@ -481,7 +650,9 @@ def search_evidence(
 ) -> dict[str, Any]:
     snapshot_digest = _snapshot_digest(case_state)
     audit_fields = _snapshot_audit_fields(case_state)
-    patient_terms = prescription.extract_patient_terms(case_state)
+    patient_terms, patient_term_provenance, patient_term_source = (
+        _patient_terms_with_provenance(case_state)
+    )
     bagang = _extract_bagang(case_state)
     if prescription.has_blocking_risk_or_conflict(case_state):
         return {
@@ -511,6 +682,8 @@ def search_evidence(
             "graph_candidates": [],
             "candidate_differences": [],
             "evidence_gaps": ["patient_standardized_symptoms_tongue_pulse_missing"],
+            "patient_term_source": patient_term_source,
+            "patient_term_evidence": patient_term_provenance,
             "bagang": bagang,
             **audit_fields,
             "meta": {
@@ -545,6 +718,7 @@ def search_evidence(
                 expert_terms=expert_terms,
                 bagang=bagang,
                 similar_case=similar_case,
+                patient_term_provenance=patient_term_provenance,
             )
         )
         is not None
@@ -615,6 +789,8 @@ def search_evidence(
         "snapshot_version": snapshot_version,
         "snapshot_digest": snapshot_digest,
         "patient_term_count": len(patient_terms),
+        "patient_term_source": patient_term_source,
+        "patient_term_evidence": patient_term_provenance,
         "bagang": bagang,
         **audit_fields,
         "similar_cases": [public_case] if public_case else [],
@@ -672,7 +848,9 @@ def finalize_diagnosis(
             ["invalid_diagnostic_review_contract"],
             snapshot_digest,
         )
-    patient_terms = prescription.extract_patient_terms(case_state)
+    patient_terms, _patient_term_provenance, _patient_term_source = (
+        _patient_terms_with_provenance(case_state)
+    )
     if prescription.has_blocking_risk_or_conflict(case_state):
         return _not_confirmed(
             snapshot_version,
@@ -762,6 +940,7 @@ def finalize_diagnosis(
         expert_terms=extract_expert_terms(case_state),
         bagang=_extract_bagang(case_state),
         similar_case=None,
+        patient_term_provenance=_patient_term_provenance,
     )
     if not candidate or not candidate["matched_patient_evidence"]:
         return _not_confirmed(
