@@ -1,0 +1,72 @@
+{
+  "scope": "platform_skill_description_data_repair",
+  "permanent_platform_fix": "reported_by_user_pending_platform_team",
+  "applied_changes": [
+    {
+      "name": "find-skills",
+      "before_chars": 393513,
+      "after_chars": 303,
+      "instruction_unchanged": true,
+      "before_sha256": "a56493ba7f48c50992561b68a276baff089556d361e0907db581e817cb13de70",
+      "candidate_sha256": "67b951275b3ecffae8c045cc015eae492f82a45d051ca5ecb5a1981c9ceaabf4"
+    },
+    {
+      "name": "pptx",
+      "before_chars": 694,
+      "after_chars": 688,
+      "instruction_unchanged": true,
+      "before_sha256": "545a9fe10b46c75571d2d0d97fe451da56cdb845d7ab7cb35b8a23df82f05963",
+      "candidate_sha256": "36479a98db028fb18136d9ef4059d588f1a3720f95be30cb94a445fcdfb87536"
+    },
+    {
+      "name": "xlsx",
+      "before_chars": 1003,
+      "after_chars": 941,
+      "instruction_unchanged": true,
+      "before_sha256": "f90f016b1e3da910767400805e5550aed79d91f128fb4fc0121b8bbc0be25c5b",
+      "candidate_sha256": "90265eb2018b81c5910ae000bb919deb72b70f381472e6836372b08a3101fddd"
+    }
+  ],
+  "persistence": {
+    "cache_reload_verified": true,
+    "all_skill_behavior_fields_preserved": true,
+    "skill_count": 27,
+    "description_chars": {
+      "find-skills": 303,
+      "pptx": 688,
+      "xlsx": 941
+    }
+  },
+  "verified_at": "2026-09-30T11:47:57.391462+08:00",
+  "synthetic_runs": [
+    {
+      "instance_id": "279419549022031872",
+      "started_at": "2026-09-30T03:13:33.564Z",
+      "completed_at": "2026-09-30T03:19:46.850Z",
+      "full_flow_passed": true,
+      "extractions": 4,
+      "native_instances_completed": 12,
+      "report_persisted_and_equal": true,
+      "prescription_with_source": true,
+      "external_snapshot_preserved": null,
+      "still_active": 0
+    },
+    {
+      "instance_id": "279425865971011584",
+      "started_at": "2026-09-30T03:38:39.673Z",
+      "completed_at": "2026-09-30T03:46:57.565Z",
+      "full_flow_passed": true,
+      "extractions": 5,
+      "native_instances_completed": 14,
+      "report_persisted_and_equal": true,
+      "prescription_with_source": true,
+      "external_snapshot_preserved": true,
+      "still_active": 0
+    }
+  ],
+  "interrupted_synthetic_run": {
+    "instance_id": "279420436104744960",
+    "cause": "shared_service_restart",
+    "counted_as_pass": false
+  }
+}

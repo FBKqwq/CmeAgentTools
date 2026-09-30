@@ -1,0 +1,2 @@
+# Only needed by the explicit DAS-PM maintenance CLI; not an application dependency.
+cryptography>=42.0.0
